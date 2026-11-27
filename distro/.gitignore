@@ -1,0 +1,8 @@
+/AppDir
+/win32target
+/win64target
+/win32inst
+/win64inst
+Papercraft-*.zip
+Papercraft-*.AppImage
+opengl_win
