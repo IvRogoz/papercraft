@@ -54,7 +54,7 @@ impl Papercraft {
             zip.write_all(&data[..])?;
         }
 
-        zip.finish()?;
+        zip.finish()?.flush()?;
         Ok(())
     }
 
@@ -90,6 +90,29 @@ impl Papercraft {
         let mut zmodel = zip.by_name("model.json")?;
         let mut papercraft: Papercraft = serde_json::from_reader(&mut zmodel)?;
         drop(zmodel);
+
+        let options = &papercraft.options;
+        if options.page_cols == 0
+            || options.page_cols > i32::MAX as u32
+            || options.pages == 0
+            || options.pages > i32::MAX as u32
+            || options.resolution == 0
+            || [options.scale, options.page_size.0, options.page_size.1]
+                .iter()
+                .any(|&v| !v.is_finite() || v <= 0.0)
+        {
+            bail!("invalid craft page or scale settings");
+        }
+        if papercraft.edges.len() != papercraft.model.num_edges()
+            || papercraft.islands.values().any(|island| {
+                usize::from(island.root) >= papercraft.model.num_faces()
+                    || !island.loc.x.is_finite()
+                    || !island.loc.y.is_finite()
+                    || !island.rot.0.is_finite()
+            })
+        {
+            bail!("invalid craft edge statuses or island data");
+        }
 
         papercraft.model.reload_textures(|file_name| {
             let Ok(mut ztex) = zip.by_name(&format!("tex/{file_name}")) else {
@@ -386,5 +409,41 @@ impl Papercraft {
         }
         papercraft.post_create();
         papercraft
+    }
+}
+
+#[cfg(test)]
+mod archive_tests {
+    use super::*;
+    use serde_json::{Value, json};
+    use std::io::Cursor;
+
+    #[test]
+    fn damaged_project_is_rejected_before_rendering() -> Result<()> {
+        let data = include_bytes!("../../../examples/die.craft");
+        Papercraft::load(Cursor::new(data))?;
+        let mut archive = zip::ZipArchive::new(Cursor::new(data))?;
+        let original: Value = serde_json::from_reader(archive.by_name("model.json")?)?;
+        for (pointer, value) in [
+            ("/model/fs/0/vs/0", json!(99999)),
+            ("/model/fs/0/es/0", json!(99999)),
+            ("/model/fs/0/m", json!(99999)),
+            ("/model/es/0/f0", json!(99999)),
+            ("/islands/0/root", json!(99999)),
+            ("/islands/0/root", json!(4294967296_u64)),
+            ("/edges", json!([])),
+            ("/options/page_cols", json!(0)),
+            ("/options/scale", json!(0)),
+        ] {
+            let mut damaged = original.clone();
+            *damaged.pointer_mut(pointer).unwrap() = value;
+            let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+            zip.start_file("model.json", zip::write::SimpleFileOptions::default())?;
+            serde_json::to_writer(&mut zip, &damaged)?;
+            let mut file = zip.finish()?;
+            file.set_position(0);
+            assert!(Papercraft::load(file).is_err(), "accepted invalid {pointer}");
+        }
+        Ok(())
     }
 }

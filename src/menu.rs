@@ -84,7 +84,8 @@ impl Command {
         let editable = app.modifiable();
         let ui = &app.data.ui;
         let enabled = match self {
-            Self::Save | Self::SaveAs | Self::ExportModel | Self::ExportSheets => !model.is_empty(),
+            Self::Save => editable && !model.is_empty(),
+            Self::SaveAs | Self::ExportModel | Self::ExportSheets => !model.is_empty(),
             Self::Import | Self::UpdateModel => editable,
             Self::Undo => editable && app.data.can_undo(),
             Self::Pieces | Self::Seams | Self::GlueTabs | Self::Snap => editable,

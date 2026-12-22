@@ -1,5 +1,30 @@
 # Changelog
 
+## 2.14.2
+
+### Projects and editing
+
+- Saving now finishes writing the new archive before replacing the previous file. If saving fails, the previous copy stays intact.
+- Undo correctly tracks unsaved changes when you move back past a save or start editing from an earlier state.
+- Read-only projects block Save and model updates, including keyboard shortcuts. **Save As** can write a separate copy while the original stays open in read-only mode.
+- Opening a damaged project with invalid model references or page settings reports an error and keeps the current project open.
+- Changing the number of columns keeps pieces on their original sheets at the same local positions.
+- New cuts receive printable edge numbers. Undoing a join restores the glue tab’s side or hidden state.
+- Updating a model refreshes the 3D view and selection coordinates immediately.
+
+### Model import and export
+
+- OBJ export skips unused vertices and writes complete faces even when triangles use separate vertices along a shared edge.
+- glTF and GLB export preserve large vertex indices across materials. Import reads normalized 8-bit and 16-bit texture coordinates.
+- STL import rotates normals with the model and calculates missing normals from each triangle.
+
+### Printable sheets
+
+- Numbered PNG and SVG files keep dots in the base name, so pages no longer overwrite one another.
+- Multipage SVG export stops cleanly on write errors and gives each page’s layers and objects unique IDs.
+- SVG export reports errors that occur while writing the last buffered data.
+- Printing models with many pieces uses less memory by sharing face coordinates across pieces.
+
 ## 2.14.1
 
 - Increased link contrast in About, License, and the GitHub footer in both themes.

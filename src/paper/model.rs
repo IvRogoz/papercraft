@@ -115,6 +115,11 @@ impl<'de> Deserialize<'de> for Model {
             multi_body: false,
             bounding_box: (Vector3::zero(), Vector3::zero()),
         };
+        // Older untextured models can omit the default material.
+        if model.textures.is_empty() && !model.faces.is_empty() {
+            model.textures.push(Texture::default());
+        }
+        model.validate().map_err(serde::de::Error::custom)?;
         model.post_create();
         Ok(model)
     }
@@ -224,6 +229,48 @@ pub struct ImportedModule<I: Importer> {
 }
 
 impl Model {
+    fn validate(&self) -> Result<()> {
+        use anyhow::bail;
+        for vertex in &self.vertices {
+            if !vertex.pos.x.is_finite() || !vertex.pos.y.is_finite() || !vertex.pos.z.is_finite() {
+                bail!("invalid vertex coordinates");
+            }
+        }
+        for (i, face) in self.faces.iter().enumerate() {
+            let [a, b, c] = face.edges;
+            if face.vertices.iter().any(|v| usize::from(*v) >= self.vertices.len())
+                || face.edges.iter().any(|e| usize::from(*e) >= self.edges.len())
+                || usize::from(face.material) >= self.textures.len()
+                || a == b || b == c || c == a
+            {
+                bail!("invalid references in face {i}");
+            }
+            let [a, b, c] = face.vertices.map(|v| self[v].pos());
+            let area_squared = (b - a).cross(c - a).magnitude2();
+            if area_squared == 0.0 || !area_squared.is_finite() {
+                bail!("degenerate face {i}");
+            }
+            for edge in face.edges {
+                let e = &self.edges[usize::from(edge)];
+                if e.f0 != FaceIndex::from(i) && e.f1 != Some(FaceIndex::from(i)) {
+                    bail!("inconsistent face-edge reference in face {i}");
+                }
+            }
+        }
+        for (i, edge) in self.edges.iter().enumerate() {
+            for face in [Some(edge.f0), edge.f1].into_iter().flatten() {
+                if usize::from(face) >= self.faces.len()
+                    || !self[face].edges.contains(&EdgeIndex::from(i))
+                {
+                    bail!("invalid face reference in edge {i}");
+                }
+            }
+            if edge.f1 == Some(edge.f0) {
+                bail!("edge {i} references the same face twice");
+            }
+        }
+        Ok(())
+    }
     pub(super) fn scale_axis_vertices(&mut self, axis: usize, factor: f32) -> Option<Vec<Vertex>> {
         if axis >= 3 || !factor.is_finite() || factor <= 0.0 || factor == 1.0 {
             return None;

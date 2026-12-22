@@ -1,0 +1,90 @@
+name: Test and package Papercraft for Windows x64
+
+on:
+  push:
+    branches:
+      - 'codex/test-2.14.2'
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    if: github.repository == 'IvRogoz/papercraft'
+    runs-on: windows-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Fetch the exact source revision
+        run: |
+          git init --quiet .
+          if ($LASTEXITCODE) { throw 'Git initialization failed' }
+          git fetch --no-tags --depth=1 "https://github.com/$env:GITHUB_REPOSITORY.git" $env:GITHUB_SHA
+          if ($LASTEXITCODE) { throw 'Source fetch failed' }
+          git checkout --quiet --detach FETCH_HEAD
+          if ($LASTEXITCODE -or (git rev-parse HEAD) -ne $env:GITHUB_SHA) { throw 'Wrong revision' }
+          $version = $env:GITHUB_REF_NAME -replace '^codex/test-', ''
+          if ($version -notmatch '^\d+\.\d+\.\d+$' -or
+              (Get-Content Cargo.toml) -notcontains "version = ""$version""") {
+            throw 'Test branch and package versions differ'
+          }
+          "VERSION=$version" >> $env:GITHUB_ENV
+
+      - name: Test and build with the locked dependencies
+        run: |
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (!$vs) { throw 'Missing Visual Studio C++ tools' }
+          Import-Module "$vs\Common7\Tools\Microsoft.VisualStudio.DevShell.dll"
+          Enter-VsDevShell -VsInstallPath $vs -SkipAutomaticLocation -DevCmdArguments '-arch=x64 -host_arch=x64'
+          $env:RC = (Get-Command rc.exe -CommandType Application | Select-Object -First 1).Source
+          $env:LIBCLANG_PATH = "$env:ProgramFiles\LLVM\bin"
+          if (!(Test-Path "$env:LIBCLANG_PATH\libclang.dll")) { throw 'Missing LLVM libclang' }
+          cargo test --release --locked --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE) { throw 'Windows tests failed' }
+          cargo build --release --locked --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE) { throw 'Release build failed' }
+
+      - name: Package the executable and 15 example models
+        run: |
+          $dir = Join-Path $env:RUNNER_TEMP 'Papercraft'
+          New-Item -ItemType Directory -Path "$dir\examples", "$dir\docs" | Out-Null
+          $exe = Get-Item 'target\x86_64-pc-windows-msvc\release\papercraft.exe'
+          if ($exe.VersionInfo.ProductVersion -ne $env:VERSION) { throw 'Unexpected executable version' }
+          Copy-Item -LiteralPath $exe.FullName, 'LICENSE', 'README.md', 'CHANGELOG.md' -Destination $dir
+          Copy-Item -LiteralPath 'docs\papercraft-workspace.png' -Destination "$dir\docs"
+          $models = Get-ChildItem -Path 'examples\*.glb', 'examples\*.obj' -File
+          if ($models.Count -ne 15) { throw 'Expected 15 example models' }
+          $models | Copy-Item -Destination "$dir\examples"
+          Copy-Item -LiteralPath 'examples\quaternius-pug.mtl', 'examples\MODEL-SOURCES.md' -Destination "$dir\examples"
+          $zip = Join-Path $env:RUNNER_TEMP "Papercraft-$env:VERSION-windows-x64.zip"
+          [IO.Compression.ZipFile]::CreateFromDirectory($dir, $zip)
+          $archive = [IO.Compression.ZipFile]::OpenRead($zip)
+          try {
+            if (!$archive.GetEntry('papercraft.exe') -or
+                ($archive.Entries | Where-Object { $_.FullName -match '\.(glb|obj)$' }).Count -ne 15) {
+              throw 'Incomplete release archive'
+            }
+          } finally {
+            $archive.Dispose()
+          }
+          Get-FileHash -LiteralPath $zip -Algorithm SHA256 | Format-List
+
+      - name: Attach the tested ZIP to an unpublished draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = $env:VERSION
+          $change = (Get-Content -Raw CHANGELOG.md) -split '(?m)^## '
+          if (($change[1] -split '\r?\n', 2)[0] -ne $tag) {
+            throw 'Changelog version mismatch'
+          }
+          $intro = 'Download the Windows x64 ZIP, extract it, and run **papercraft.exe**. The archive includes 15 example models.'
+          $notes = $intro + ([Environment]::NewLine * 2) + $change[1].Substring($tag.Length).Trim()
+          $notesPath = Join-Path $env:RUNNER_TEMP 'release-notes.md'
+          Set-Content -LiteralPath $notesPath -Value $notes -Encoding utf8NoBOM
+          $zip = Join-Path $env:RUNNER_TEMP "Papercraft-$tag-windows-x64.zip"
+          gh release create $tag $zip --repo $env:GITHUB_REPOSITORY --target $env:GITHUB_SHA --draft --title "Papercraft $tag" --notes-file $notesPath
+          if ($LASTEXITCODE) { throw 'Draft release upload failed' }

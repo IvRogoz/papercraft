@@ -27,14 +27,30 @@ fn v_write_vec2(w: &mut Vec<u8>, v: Vector2) {
     w.extend_from_slice(&v.y.to_le_bytes());
 }
 
-fn v_write_index_as_u16(w: &mut Vec<u8>, x: VertexIndex) {
-    let x = usize::from(x) as u16;
-    w.extend_from_slice(&x.to_le_bytes());
-}
-
-fn v_write_index_as_u32(w: &mut Vec<u8>, x: VertexIndex) {
-    let x = usize::from(x) as u32;
-    w.extend_from_slice(&x.to_le_bytes());
+fn write_indices(
+    buffer: &mut Vec<u8>,
+    indices: impl Iterator<Item = VertexIndex> + Clone,
+) -> (BufferView, u32) {
+    // All primitives share one vertex buffer. The all-ones index is reserved by glTF.
+    let wide = indices.clone().any(|v| usize::from(v) >= usize::from(u16::MAX));
+    let byte_offset = buffer.len().next_multiple_of(4);
+    buffer.resize(byte_offset, 0);
+    for index in indices {
+        let index = usize::from(index);
+        if wide {
+            buffer.extend_from_slice(&(index as u32).to_le_bytes());
+        } else {
+            buffer.extend_from_slice(&(index as u16).to_le_bytes());
+        }
+    }
+    let view = BufferView {
+        buffer: 0,
+        byte_length: buffer.len() - byte_offset,
+        byte_offset,
+        byte_stride: None,
+        target: Some(glow::ELEMENT_ARRAY_BUFFER),
+    };
+    (view, if wide { glow::UNSIGNED_INT } else { glow::UNSIGNED_SHORT })
 }
 
 fn write_u32(mut w: impl Write, x: u32) -> std::io::Result<()> {
@@ -107,6 +123,7 @@ fn export_pieces(papercraft: &Papercraft, name: &str, gltf_format: GltfFormat) -
         buffer_view: 0,
         byte_offset: 0,
         component_type: glow::FLOAT,
+        normalized: false,
         count: model.num_vertices(),
         bbox: Some(BoundingBox {
             min: (bb_min / GLTF_SCALE).into(),
@@ -115,35 +132,23 @@ fn export_pieces(papercraft: &Papercraft, name: &str, gltf_format: GltfFormat) -
     });
 
     // Normal (1)
-    buffer_views.push(BufferView {
-        buffer: 0,
-        byte_length: vertex_stride * model.num_vertices(),
-        byte_offset: size_of::<Vector3>(),
-        byte_stride: Some(vertex_stride),
-        target: Some(glow::ARRAY_BUFFER),
-    });
     accessors.push(Accessor {
         ty: "VEC3",
-        buffer_view: 1,
-        byte_offset: 0,
+        buffer_view: 0,
+        byte_offset: size_of::<Vector3>(),
         component_type: glow::FLOAT,
+        normalized: false,
         count: model.num_vertices(),
         bbox: None,
     });
 
     // UV (2)
-    buffer_views.push(BufferView {
-        buffer: 0,
-        byte_length: vertex_stride * model.num_vertices(),
-        byte_offset: 2 * size_of::<Vector3>(),
-        byte_stride: Some(vertex_stride),
-        target: Some(glow::ARRAY_BUFFER),
-    });
     accessors.push(Accessor {
         ty: "VEC2",
-        buffer_view: 2,
-        byte_offset: 0,
+        buffer_view: 0,
+        byte_offset: 2 * size_of::<Vector3>(),
         component_type: glow::FLOAT,
+        normalized: false,
         count: model.num_vertices(),
         bbox: None,
     });
@@ -161,41 +166,18 @@ fn export_pieces(papercraft: &Papercraft, name: &str, gltf_format: GltfFormat) -
 
         // Indices
         let num_indices = 3 * faces.len();
-        let use_32_bit_indices = num_indices > 65000;
-
-        buffer_views.push(BufferView {
-            buffer: 0,
-            byte_length: num_indices
-                * if use_32_bit_indices {
-                    size_of::<u32>()
-                } else {
-                    size_of::<u16>()
-                },
-            byte_offset: buffer.len(),
-            byte_stride: None,
-            target: Some(glow::ELEMENT_ARRAY_BUFFER),
-        });
+        let (view, component_type) =
+            write_indices(&mut buffer, faces.iter().flat_map(|f| f.index_vertices()));
+        buffer_views.push(view);
         accessors.push(Accessor {
             ty: "SCALAR",
             buffer_view: buffer_views.len() - 1,
             byte_offset: 0,
-            component_type: if use_32_bit_indices {
-                glow::UNSIGNED_INT
-            } else {
-                glow::UNSIGNED_SHORT
-            },
+            component_type,
+            normalized: false,
             count: num_indices,
             bbox: None,
         });
-
-        let write_index = if use_32_bit_indices {
-            v_write_index_as_u32
-        } else {
-            v_write_index_as_u16
-        };
-        for &v in faces.iter().flat_map(|f| f.vertices.iter()) {
-            write_index(&mut buffer, v);
-        }
 
         let material;
 
@@ -381,4 +363,27 @@ pub fn export(papercraft: &Papercraft, file_name: &Path, gltf_format: GltfFormat
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn index_width_depends_on_global_vertex_numbers() {
+        let mut buffer = Vec::new();
+        let indices = |ids: [usize; 3]| ids.map(VertexIndex::from).into_iter();
+        let (small, ty) = write_indices(&mut buffer, indices([0, 1, 65_534]));
+        assert_eq!(ty, glow::UNSIGNED_SHORT);
+        assert_eq!(small.byte_length, 6);
+        for id in [65_535, 65_536] {
+            let (large, ty) = write_indices(&mut buffer, indices([id, 3, 4]));
+            assert_eq!(ty, glow::UNSIGNED_INT);
+            assert_eq!(large.byte_offset % 4, 0);
+            assert_eq!(large.byte_length, 12);
+            let start = large.byte_offset;
+            let bytes = buffer[start..start + 4].try_into().unwrap();
+            assert_eq!(u32::from_le_bytes(bytes) as usize, id);
+        }
+    }
 }

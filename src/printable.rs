@@ -1,8 +1,4 @@
-use std::{
-    io::Write,
-    sync::{Condvar, Mutex},
-    thread,
-};
+use std::{collections::VecDeque, io::Write, thread};
 
 use crate::semaphore::Semaphore;
 
@@ -15,12 +11,38 @@ fn file_name_for_page(file_name: &Path, page: u32) -> PathBuf {
     }
     let ext = file_name.extension().unwrap_or_default();
     let stem = file_name.file_stem().unwrap_or_default();
-    let stem = stem.to_string_lossy();
-    let stem = stem.strip_suffix("_1").unwrap_or(&stem);
-    let parent = file_name.parent().map(|p| p.to_owned()).unwrap_or_default();
-    let mut name = PathBuf::from(format!("{}_{}", stem, page + 1));
-    name.set_extension(ext);
-    parent.join(name)
+    let base = stem.to_str().and_then(|s| s.strip_suffix("_1"))
+        .map(std::ffi::OsStr::new).unwrap_or(stem);
+    let mut name = base.to_owned();
+    name.push(format!("_{}", page + 1));
+    if !ext.is_empty() {
+        name.push(".");
+        name.push(ext);
+    }
+    file_name.with_file_name(name)
+}
+
+fn page_destinations(path: &Path, count: u32) -> Result<Vec<PathBuf>> {
+    let names: Vec<_> = (0..count).map(|page| file_name_for_page(path, page)).collect();
+    let mut seen = std::collections::HashSet::new();
+    for name in &names {
+        if !seen.insert(name) {
+            anyhow::bail!("Two sheets would write to {}", name.display());
+        }
+    }
+    Ok(names)
+}
+
+type SvgPage<'a> = thread::ScopedJoinHandle<'a, Result<Vec<u8>>>;
+
+fn finish_svg_page(page: SvgPage<'_>) -> Result<Vec<u8>> {
+    page.join().map_err(|_| anyhow::anyhow!("SVG page compression failed"))?
+}
+
+fn finish_svg(out: &mut impl Write) -> Result<()> {
+    writeln!(out, "</svg>")?;
+    out.flush()?;
+    Ok(())
 }
 
 impl GlobalContext {
@@ -319,7 +341,7 @@ impl GlobalContext {
         let page_size = Vector2::from(options.page_size);
         let edge_id_position = options.edge_id_position;
 
-        let file_name = PathBuf::from(file_name);
+        let destinations = page_destinations(file_name, options.pages)?;
 
         let sem_results = Semaphore::new_with_cpu_num(Vec::<Result<()>>::new());
 
@@ -346,20 +368,18 @@ impl GlobalContext {
                     )?;
 
                     if edge_id_position != EdgeIdPosition::Inside {
-                        Self::svg_write_layer_text(&mut prefix, texts)?;
+                        Self::svg_write_layer_text(&mut prefix, texts, "")?;
                     }
 
                     let mut suffix = Vec::new();
 
                     if edge_id_position == EdgeIdPosition::Inside {
-                        Self::svg_write_layer_text(&mut suffix, texts)?;
+                        Self::svg_write_layer_text(&mut suffix, texts, "")?;
                     }
 
-                    self.svg_write_layer_cut_fold(page, &mut suffix, lines_by_island, extra)?;
+                    self.svg_write_layer_cut_fold(page, &mut suffix, lines_by_island, extra, "")?;
 
-                    writeln!(&mut suffix, r#"</svg>"#)?;
-
-                    let name = file_name_for_page(&file_name, page);
+                    let name = destinations[page as usize].clone();
                     s.spawn({
                         let sem_results = &sem_results;
                         move || {
@@ -371,9 +391,9 @@ impl GlobalContext {
                                 let mut out = std::io::BufWriter::new(out);
 
                                 out.write_all(&prefix)?;
-                                Self::svg_write_layer_background(&mut out, &pixbuf, page_size)?;
+                                Self::svg_write_layer_background(&mut out, &pixbuf, page_size, "")?;
                                 out.write_all(&suffix)?;
-                                drop(out);
+                                finish_svg(&mut out)?;
 
                                 log::debug!("Saved page {}", name.display());
                                 Ok(())
@@ -401,11 +421,12 @@ impl GlobalContext {
         w: &mut impl Write,
         pixbuf: &image::RgbaImage,
         page_size: Vector2,
+        id_prefix: &str,
     ) -> Result<()> {
         // begin layer Background
         writeln!(
             w,
-            r#"<g inkscape:label="Background" inkscape:groupmode="layer" id="Background">"#
+            r#"<g inkscape:label="Background" inkscape:groupmode="layer" id="{id_prefix}Background">"#
         )?;
         write!(
             w,
@@ -417,7 +438,7 @@ impl GlobalContext {
 
         writeln!(
             w,
-            r#"" id="background" x="0" y="0" style="display:inline"/>"#
+            r#"" id="{id_prefix}background" x="0" y="0" style="display:inline"/>"#
         )?;
         writeln!(w, r#"</g>"#)?;
         // end layer Background
@@ -438,14 +459,18 @@ impl GlobalContext {
         Ok(())
     }
 
-    fn svg_write_layer_text(out: &mut Vec<u8>, texts: &[PrintableText]) -> Result<()> {
+    fn svg_write_layer_text(
+        out: &mut Vec<u8>,
+        texts: &[PrintableText],
+        id_prefix: &str,
+    ) -> Result<()> {
         if texts.is_empty() {
             return Ok(());
         }
         // begin layer Text
         writeln!(
             out,
-            r#"<g inkscape:label="Text" inkscape:groupmode="layer" id="Text">"#
+            r#"<g inkscape:label="Text" inkscape:groupmode="layer" id="{id_prefix}Text">"#
         )?;
         for text in texts {
             let basis2: cgmath::Basis2<f32> = Rotation2::from_angle(-text.angle);
@@ -476,13 +501,14 @@ impl GlobalContext {
         suffix: &mut Vec<u8>,
         lines_by_island: &[(IslandKey, PaperDrawFaceArgs)],
         extra: &PaperDrawFaceArgsExtra,
+        id_prefix: &str,
     ) -> Result<()> {
         // begin layer Cut
         let options = self.data.papercraft().options();
         let in_page = options.is_in_page_fn(page);
         writeln!(
             suffix,
-            r#"<g inkscape:label="Cut" inkscape:groupmode="layer" id="Cut" style="display:none">"#
+            r#"<g inkscape:label="Cut" inkscape:groupmode="layer" id="{id_prefix}Cut" style="display:none">"#
         )?;
         for (idx, (i_island, lines)) in lines_by_island.iter().enumerate() {
             let perimeter = self.data.papercraft().island_perimeter(*i_island);
@@ -503,7 +529,7 @@ impl GlobalContext {
             if touching {
                 writeln!(
                     suffix,
-                    r#"<path style="fill:none;stroke:#000000;stroke-width:1;stroke-linecap:butt;stroke-linejoin:miter" id="cut_{idx}" d=""#
+                    r#"<path style="fill:none;stroke:#000000;stroke-width:1;stroke-linecap:butt;stroke-linejoin:miter" id="{id_prefix}cut_{idx}" d=""#
                 )?;
                 write!(suffix, r#"M "#)?;
                 for p in contour_points {
@@ -519,12 +545,12 @@ impl GlobalContext {
         // begin layer Fold
         writeln!(
             suffix,
-            r#"<g inkscape:label="Fold" inkscape:groupmode="layer" id="Fold" style="display:none">"#
+            r#"<g inkscape:label="Fold" inkscape:groupmode="layer" id="{id_prefix}Fold" style="display:none">"#
         )?;
         for fold_kind in [EdgeDrawKind::Mountain, EdgeDrawKind::Valley] {
             writeln!(
                 suffix,
-                r#"<g inkscape:label="{0}" inkscape:groupmode="layer" id="{0}">"#,
+                r#"<g inkscape:label="{0}" inkscape:groupmode="layer" id="{id_prefix}{0}">"#,
                 match fold_kind {
                     EdgeDrawKind::Mountain => "Mountain",
                     EdgeDrawKind::Valley => "Valley",
@@ -547,7 +573,7 @@ impl GlobalContext {
                     };
                     writeln!(
                         suffix,
-                        r#"<path style="fill:none;stroke:{1};stroke-width:1;stroke-linecap:butt;stroke-linejoin:miter" id="{2}_{0}" d=""#,
+                        r#"<path style="fill:none;stroke:{1};stroke-width:1;stroke-linecap:butt;stroke-linejoin:miter" id="{id_prefix}{2}_{0}" d=""#,
                         idx, color, prefix
                     )?;
                     for (a, b) in page_creases {
@@ -568,77 +594,46 @@ impl GlobalContext {
         let page_size = Vector2::from(options.page_size);
         let edge_id_position = options.edge_id_position;
 
-        // Instead of a channel use a shared Vec of images. Since the compression is done
-        // in a thread pool, the result may be out of order, and a channel is not ideal for that.
-        let received_pages: Mutex<Vec<Vec<u8>>> =
-            Mutex::new((0..options.pages).map(|_| Vec::new()).collect());
-        let cvar_pages = Condvar::new();
+        let file = std::fs::File::create(file_name)?;
+        let mut f = std::io::BufWriter::new(file);
+        writeln!(
+            &mut f,
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="no"?>"#
+        )?;
+        writeln!(
+            &mut f,
+            r#"<svg width="{0}mm" height="{1}mm" viewBox="0 0 {0} {1}" version="1.1" xmlns="http://www.w3.org/2000/svg" xmlns:inkscape="http://www.inkscape.org/namespaces/inkscape" xmlns:sodipodi="http://sodipodi.sourceforge.net/DTD/sodipodi-0.dtd" xmlns:xlink="http://www.w3.org/1999/xlink">"#,
+            page_size.x, page_size.y
+        )?;
 
-        // Use this semaphore to limit the number of images in memory, to avoid OOM.
-        let sem_results = Semaphore::new_with_cpu_num(());
+        writeln!(&mut f, r#"<sodipodi:namedview>"#)?;
+        for page in 0..options.pages {
+            let page_offs = options.page_position(page);
+            writeln!(
+                &mut f,
+                r#"<inkscape:page x="{}" y="{}" width="{}" height="{}" id="Page_{}" />"#, // margin?
+                page_offs.x,
+                page_offs.y,
+                page_size.x,
+                page_size.y,
+                page + 1
+            )?;
+        }
+        writeln!(&mut f, r#"</sodipodi:namedview>"#)?;
 
-        thread::scope(|s| {
-            // This thread writes the actual SVG file. It could be done in the main thread, but then it would have to go after `generate_pages`, and then
-            // all the images would be in memory at the same time, and that's could overflow the available RAM
-            let th_write = s.spawn(|| {
-                let file_name = PathBuf::from(file_name);
-                let f = std::fs::File::create(&file_name)?;
-                let mut f = std::io::BufWriter::new(f);
-
-                let page_size = Vector2::from(options.page_size);
-                writeln!(
-                    &mut f,
-                    r#"<?xml version="1.0" encoding="UTF-8" standalone="no"?>"#
-                )?;
-                writeln!(
-                    &mut f,
-                    r#"<svg width="{0}mm" height="{1}mm" viewBox="0 0 {0} {1}" version="1.1" xmlns="http://www.w3.org/2000/svg" xmlns:inkscape="http://www.inkscape.org/namespaces/inkscape" xmlns:sodipodi="http://sodipodi.sourceforge.net/DTD/sodipodi-0.dtd" xmlns:xlink="http://www.w3.org/1999/xlink">"#,
-                    page_size.x, page_size.y
-                )?;
-
-                writeln!(&mut f, r#"<sodipodi:namedview>"#)?;
-                for page in 0..options.pages {
-                    let page_offs = options.page_position(page);
-                    writeln!(
-                        &mut f,
-                        r#"<inkscape:page x="{}" y="{}" width="{}" height="{}" id="Page_{}" />"#, // margin?
-                        page_offs.x,
-                        page_offs.y,
-                        page_size.x,
-                        page_size.y,
-                        page + 1
-                    )?;
-                }
-                writeln!(&mut f, r#"</sodipodi:namedview>"#)?;
-
-                // Receive all the pages in order.
-                // The generating threads may end out of order, and we are limiting the size of the pool thread,
-                // but the threads are spawn in order, so the desired page is always either already generated or in-flight.
-                for desired_page in 0 .. options.pages as usize {
-                    let page = {
-                        let received_pages = received_pages.lock().unwrap();
-                        let mut received_pages = cvar_pages.wait_while(received_pages, |r| r[desired_page].is_empty()).unwrap();
-                        std::mem::take(&mut received_pages[desired_page])
-                    };
-
-                    f.write_all(&page)?;
-
-                    sem_results.signal(1);
-                }
-
-                writeln!(&mut f, r#"</svg>"#)?;
-
-                Ok(())
-            });
-
-            generate_pages(
+        // Keep only a bounded window of compression tasks. The producer owns
+        // the writer, so neither error path waits for another page to arrive.
+        let limit = num_cpus::get().max(1);
+        thread::scope(|s| -> Result<()> {
+            let mut pending: VecDeque<SvgPage<'_>> = VecDeque::new();
+            let mut result = generate_pages(
                 &self.gl_fixs,
                 self.data.papercraft(),
                 &self.gl_model,
                 &self.gl_view,
                 None,
                 |page, pixbuf, extra, texts, lines_by_island| {
-                    sem_results.wait(1);
+                    let id_prefix = format!("page_{}_", page + 1);
 
                     let page_offs = options.page_position(page);
 
@@ -647,62 +642,61 @@ impl GlobalContext {
                     // start layer Page
                     writeln!(
                         &mut prefix,
-                        r#"<g inkscape:label="Page_{}" inkscape:groupmode="layer" id="Text" transform="translate({},{})">"#,
+                        r#"<g inkscape:label="Page_{}" inkscape:groupmode="layer" id="{id_prefix}layer" transform="translate({},{})">"#,
                         page + 1,
                         page_offs.x,
                         page_offs.y
                     )?;
 
                     if edge_id_position != EdgeIdPosition::Inside {
-                        Self::svg_write_layer_text(&mut prefix, texts)?;
+                        Self::svg_write_layer_text(&mut prefix, texts, &id_prefix)?;
                     }
 
                     let mut suffix = Vec::new();
 
                     if edge_id_position == EdgeIdPosition::Inside {
-                        Self::svg_write_layer_text(&mut suffix, texts)?;
+                        Self::svg_write_layer_text(&mut suffix, texts, &id_prefix)?;
                     }
 
-                    self.svg_write_layer_cut_fold(page, &mut suffix, lines_by_island, extra)
-                        .unwrap();
+                    self.svg_write_layer_cut_fold(
+                        page, &mut suffix, lines_by_island, extra, &id_prefix,
+                    )?;
 
                     writeln!(&mut suffix, r#"</g>"#)?;
                     // end layer Page
 
-                    s.spawn({
-                        let received_pages = &received_pages;
-                        let cvar_data = &cvar_pages;
-                        move || {
-                            log::debug!("SVG page {page}");
-
-                            // Writing on a Vec<u8> can't fail
-                            Self::svg_write_layer_background(&mut prefix, &pixbuf, page_size)
-                                .unwrap();
-                            prefix.write_all(&suffix).unwrap();
-
-                            log::debug!("Saved page {page}");
-
-                            // Send the page to the writing thread
-                            {
-                                let mut received_pages = received_pages.lock().unwrap();
-                                received_pages[page as usize] = prefix;
-                                cvar_data.notify_one();
-                            }
-                        }
-                    });
+                    let job = thread::Builder::new().spawn_scoped(s, move || -> Result<Vec<u8>> {
+                        Self::svg_write_layer_background(
+                            &mut prefix, &pixbuf, page_size, &id_prefix,
+                        )?;
+                        prefix.extend_from_slice(&suffix);
+                        Ok(prefix)
+                    })?;
+                    pending.push_back(job);
+                    if pending.len() >= limit {
+                        let data = finish_svg_page(pending.pop_front().unwrap())?;
+                        f.write_all(&data)?;
+                    }
                     Ok(())
                 },
-            )?;
+            );
 
-            // Wait for the write thread to finish and forward the error if any
-            let res: Result<()> = th_write.join().unwrap();
-            res
-        })?;
-        Ok(())
+            // Join outstanding work even after failure. Never write more data
+            // after an error, and retain the original cause.
+            for job in pending {
+                let page = finish_svg_page(job);
+                result = result.and_then(|()| {
+                    f.write_all(&page?)?;
+                    Ok(())
+                });
+            }
+            result?;
+            finish_svg(&mut f)
+        })
     }
 
     fn generate_png(&self, font_atlas: &imgui::FontAtlas, file_name: &Path) -> Result<()> {
-        let file_name = PathBuf::from(file_name);
+        let destinations = page_destinations(file_name, self.data.papercraft().options().pages)?;
 
         let sem_results = Semaphore::new_with_cpu_num(Vec::<Result<()>>::new());
 
@@ -716,7 +710,7 @@ impl GlobalContext {
                 |page, pixbuf, _, _texts, _| {
                     sem_results.wait(1);
 
-                    let name = file_name_for_page(&file_name, page);
+                    let name = destinations[page as usize].clone();
                     s.spawn({
                         let sem_results = &sem_results;
                         move || {
@@ -726,6 +720,7 @@ impl GlobalContext {
                                 let f = std::fs::File::create(&name)?;
                                 let mut f = std::io::BufWriter::new(f);
                                 pixbuf.write_to(&mut f, image::ImageFormat::Png)?;
+                                f.flush()?;
                                 log::debug!("Saved page {}", name.display());
                                 Ok(())
                             })())
@@ -1122,4 +1117,57 @@ where
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn numbered_sheets_keep_the_entire_stem() {
+        for ext in ["svg", "png"] {
+            let name = format!("part.v2.{ext}");
+            let pages = page_destinations(Path::new(&name), 3).unwrap();
+            assert_eq!(pages[0], PathBuf::from(&name));
+            assert_eq!(pages[1], PathBuf::from(format!("part.v2_2.{ext}")));
+            assert_eq!(pages[2], PathBuf::from(format!("part.v2_3.{ext}")));
+        }
+        let pages = page_destinations(Path::new("part.v2_1.svg"), 2).unwrap();
+        assert_eq!(pages[1], Path::new("part.v2_2.svg"));
+    }
+
+    #[test]
+    fn svg_propagates_final_flush_and_worker_errors() {
+        struct FailFlush;
+        impl Write for FailFlush {
+            fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+                Ok(data.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Err(std::io::Error::other("flush failed"))
+            }
+        }
+        assert!(finish_svg(&mut FailFlush).is_err());
+        thread::scope(|s| {
+            let failed = s.spawn(|| -> Result<Vec<u8>> { anyhow::bail!("encoding failed") });
+            assert!(finish_svg_page(failed).is_err());
+        });
+    }
+
+    #[test]
+    fn multipage_background_ids_are_unique() {
+        let mut data = Vec::new();
+        for page in 1..=2 {
+            GlobalContext::svg_write_layer_background(
+                &mut data,
+                &image::RgbaImage::new(1, 1),
+                Vector2::new(1.0, 1.0),
+                &format!("page_{page}_"),
+            ).unwrap();
+        }
+        let svg = String::from_utf8(data).unwrap();
+        let ids: std::collections::HashSet<_> = svg.split(" id=\"").skip(1)
+            .map(|part| part.split('"').next().unwrap()).collect();
+        assert_eq!(ids.len(), 4);
+    }
 }

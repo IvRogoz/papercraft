@@ -186,6 +186,7 @@ impl<'a> Gltf<'a> {
         Some(Access {
             _pd: std::marker::PhantomData,
             component_type: accessor.component_type,
+            normalized: accessor.normalized,
             count: accessor.count,
             buffer,
             stride,
@@ -196,8 +197,7 @@ impl<'a> Gltf<'a> {
         let buffer_view = self.header.buffer_views.get(idx)?;
         let buffer = self.buffers.get(buffer_view.buffer)?;
         let stride = buffer_view.byte_stride;
-        let bs = buffer
-            .get(buffer_view.byte_offset..buffer_view.byte_offset + buffer_view.byte_length)?;
+        let bs = buffer.get(buffer_view.byte_offset..)?.get(..buffer_view.byte_length)?;
         Some((bs, stride))
     }
 
@@ -261,10 +261,10 @@ impl<'a> Gltf<'a> {
                         .attributes
                         .normal
                         .and_then(|a_normal| self.access::<Vector3>(a_normal));
-                    let texcoord = pri
-                        .attributes
-                        .texcoord_0
-                        .and_then(|a_texcoord| self.access::<Vector2>(a_texcoord));
+                    let texcoord = pri.attributes.texcoord_0.map(|id| {
+                        self.access::<Vector2>(id)
+                            .ok_or_else(|| anyhow!("invalid TEXCOORD_0 accessor {id}"))
+                    }).transpose()?;
 
                     let tex = pri.material.and_then(|i_material| {
                         let mat = self.header.materials.get(i_material)?;
@@ -292,12 +292,14 @@ impl<'a> Gltf<'a> {
                                     .normalize()
                             })
                         });
-                        let uv = texcoord.as_ref().map_or_else(
-                            || [Vector2::zero(); 3],
-                            |texcoord| {
-                                indices.map(|index| texcoord.get(index).unwrap_or(Vector2::zero()))
-                            },
-                        );
+                        let mut uv = [Vector2::zero(); 3];
+                        if let Some(coords) = &texcoord {
+                            for (out, index) in uv.iter_mut().zip(indices) {
+                                *out = coords.get(index).ok_or_else(|| {
+                                    anyhow!("invalid or unsupported TEXCOORD_0 at vertex {index}")
+                                })?;
+                            }
+                        }
                         f_emit_face(tex, ps, ns, uv);
 
                         Ok(())
@@ -475,6 +477,8 @@ pub struct Accessor<'a> {
     #[serde(default)]
     pub byte_offset: usize,
     pub component_type: u32,
+    #[serde(default)]
+    pub normalized: bool,
     pub count: usize,
 
     #[serde(default, flatten, skip_serializing_if = "Option::is_none")]
@@ -531,25 +535,30 @@ struct TextureRef {
     index: usize,
 }
 
+fn component_bytes<const N: usize>(data: &[u8], index: usize) -> Option<[u8; N]> {
+    data.get(index.checked_mul(N)?..)?.first_chunk().copied()
+}
+
 trait Scalar: Default + Copy {
-    fn get(data: &[u8], component_type: u32, offs: usize) -> Option<Self>;
+    fn get(data: &[u8], component_type: u32, normalized: bool, offs: usize) -> Option<Self>;
 }
 
 impl Scalar for u32 {
-    fn get(data: &[u8], component_type: u32, idx: usize) -> Option<Self> {
+    fn get(data: &[u8], component_type: u32, normalized: bool, idx: usize) -> Option<Self> {
+        if normalized {
+            return None;
+        }
         match component_type {
             glow::BYTE | glow::UNSIGNED_BYTE => {
                 let x = *data.get(idx)?;
                 Some(u32::from(x))
             }
             glow::SHORT | glow::UNSIGNED_SHORT => {
-                let bs = data.get(2 * idx..2 * (idx + 1))?;
-                let x = u16::from_le_bytes(bs.try_into().unwrap());
+                let x = u16::from_le_bytes(component_bytes(data, idx)?);
                 Some(u32::from(x))
             }
             glow::UNSIGNED_INT => {
-                let bs = data.get(4 * idx..4 * (idx + 1))?;
-                let x = u32::from_le_bytes(bs.try_into().unwrap());
+                let x = u32::from_le_bytes(component_bytes(data, idx)?);
                 Some(x)
             }
             _ => {
@@ -561,13 +570,15 @@ impl Scalar for u32 {
 }
 
 impl Scalar for f32 {
-    fn get(data: &[u8], component_type: u32, idx: usize) -> Option<Self> {
-        #[allow(clippy::single_match_else)]
+    fn get(data: &[u8], component_type: u32, normalized: bool, idx: usize) -> Option<Self> {
         match component_type {
-            glow::FLOAT => {
-                let bs = data.get(4 * idx..4 * (idx + 1))?;
-                let x = u32::from_le_bytes(bs.try_into().unwrap());
-                Some(f32::from_bits(x))
+            glow::UNSIGNED_BYTE if normalized => Some(*data.get(idx)? as f32 / 255.0),
+            glow::UNSIGNED_SHORT if normalized => {
+                let value = u16::from_le_bytes(component_bytes(data, idx)?);
+                Some(f32::from(value) / 65535.0)
+            }
+            glow::FLOAT if !normalized => {
+                Some(f32::from_le_bytes(component_bytes(data, idx)?))
             }
             _ => {
                 log::warn!("Unknown component type 0x{component_type:X}");
@@ -614,6 +625,7 @@ impl AccessorType for Vector3 {
 struct Access<'a, T> {
     _pd: std::marker::PhantomData<T>,
     component_type: u32,
+    normalized: bool,
     count: usize,
     buffer: &'a [u8],
     stride: Option<usize>,
@@ -621,6 +633,9 @@ struct Access<'a, T> {
 
 impl<T: AccessorType> Access<'_, T> {
     fn get(&self, idx: usize) -> Option<T> {
+        if idx >= self.count {
+            return None;
+        }
         let mut d = [T::Inner::default(); 3];
         for (i, r) in d.iter_mut().enumerate().take(T::N) {
             *r = self.get_scalar(idx, i)?;
@@ -629,10 +644,10 @@ impl<T: AccessorType> Access<'_, T> {
     }
     fn get_scalar(&self, idx: usize, comp: usize) -> Option<T::Inner> {
         let (buffer, offs) = match self.stride {
-            None => (self.buffer, T::N * idx + comp),
-            Some(stride) => (self.buffer.get(stride * idx..)?, comp),
+            None => (self.buffer, T::N.checked_mul(idx)?.checked_add(comp)?),
+            Some(stride) => (self.buffer.get(stride.checked_mul(idx)?..)?, comp),
         };
-        Scalar::get(buffer, self.component_type, offs)
+        Scalar::get(buffer, self.component_type, self.normalized, offs)
     }
 }
 
@@ -673,4 +688,36 @@ fn decode_data_uri(mut data: &str) -> Result<Vec<u8>> {
     }
     let res = BASE64_STANDARD.decode(data)?;
     Ok(res)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalized_texture_coordinates_respect_stride_and_bounds() {
+        let bytes = Access::<Vector2> {
+            _pd: std::marker::PhantomData,
+            component_type: glow::UNSIGNED_BYTE,
+            normalized: true,
+            count: 2,
+            buffer: &[0, 255, 7, 7, 128, 64, 7, 7],
+            stride: Some(4),
+        };
+        assert_eq!(bytes.get(0), Some(Vector2::new(0.0, 1.0)));
+        assert_eq!(bytes.get(1), Some(Vector2::new(128.0 / 255.0, 64.0 / 255.0)));
+        assert!(bytes.get(2).is_none());
+        let mut shorts = Access::<Vector2> {
+            component_type: glow::UNSIGNED_SHORT,
+            buffer: &[0, 0, 255, 255, 0, 128, 1, 0],
+            stride: None,
+            ..bytes
+        };
+        assert_eq!(shorts.get(0), Some(Vector2::new(0.0, 1.0)));
+        assert_eq!(shorts.get(1), Some(Vector2::new(32768.0 / 65535.0, 1.0 / 65535.0)));
+        assert!(component_bytes::<2>(&[], usize::MAX).is_none());
+        assert!(component_bytes::<4>(&[1, 2, 3], 0).is_none());
+        shorts.normalized = false;
+        assert!(shorts.get(0).is_none());
+    }
 }

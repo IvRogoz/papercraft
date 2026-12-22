@@ -136,6 +136,8 @@ pub struct JoinResult {
     pub prev_root: FaceIndex,
     pub prev_rot: Rad<f32>,
     pub prev_loc: Vector2,
+    pub prev_flap: FlapSide,
+    pub prev_order: IslandOrder,
 }
 
 fn my_true() -> bool {
@@ -605,21 +607,33 @@ impl Papercraft {
         relocate_pieces: bool,
     ) -> PaperOptions {
         let scale = options.scale / self.options.scale;
-        // Compute positions relative to the nearest page
-        let page_pos: Option<FxHashMap<_, _>> = if relocate_pieces {
-            Some(
-                self.islands
-                    .iter()
-                    .map(|(i_island, island)| {
-                        let mut po = self.options.global_to_page(island.location());
-                        po.offset *= scale;
-                        (i_island, po)
-                    })
-                    .collect(),
-            )
-        } else {
-            None
-        };
+        // Keep the linear sheet number and the local offset when reflowing columns.
+        let page_pos = relocate_pieces.then(|| {
+            self.islands
+                .iter()
+                .filter_map(|(key, island)| {
+                    let mut po = self.options.global_to_page(island.location());
+                    if options.page_cols != self.options.page_cols {
+                        let page = (po.row as u32)
+                            .checked_mul(self.options.page_cols)?
+                            .checked_add(po.col as u32)?;
+                        // Leave pieces outside the old sheets at their workspace positions.
+                        if po.col as u32 >= self.options.page_cols
+                            || page >= self.options.pages
+                            || po.offset.x < 0.0 || po.offset.y < 0.0
+                            || po.offset.x >= self.options.page_size.0
+                            || po.offset.y >= self.options.page_size.1
+                        {
+                            return None;
+                        }
+                        po.row = (page / options.page_cols) as i32;
+                        po.col = (page % options.page_cols) as i32;
+                    }
+                    po.offset *= scale;
+                    Some((key, po))
+                })
+                .collect::<Vec<_>>()
+        });
 
         // Apply the new options
         std::mem::swap(&mut self.options, &mut options);
@@ -1085,12 +1099,12 @@ impl Papercraft {
         i_edge: EdgeIndex,
         priority_face: Option<FaceIndex>,
     ) -> Option<JoinResult> {
-        match self.edges[usize::from(i_edge)] {
-            RealEdgeStatus::Cut(_) => {}
+        let prev_flap = match self.edges[usize::from(i_edge)] {
+            RealEdgeStatus::Cut(flap) => flap,
             _ => {
                 return None;
             }
-        }
+        };
         let edge = &self.model[i_edge];
         let (i_face_a, Some(i_face_b)) = edge.faces() else {
             return None;
@@ -1118,13 +1132,17 @@ impl Papercraft {
             prev_root: island_b.root_face(),
             prev_rot: island_b.rotation(),
             prev_loc: island_b.location(),
+            prev_flap,
+            prev_order: island_b.order,
         })
     }
 
     pub fn edge_undo_join(&mut self, join_result: &JoinResult) {
         self.edge_cut(join_result.i_edge, None);
+        self.edges[usize::from(join_result.i_edge)] = RealEdgeStatus::Cut(join_result.prev_flap);
         let i_prev_island = self.island_by_face(join_result.prev_root);
         let island = self.island_by_key_mut(i_prev_island).unwrap();
+        island.order = join_result.prev_order;
 
         island.reset_transformation(
             join_result.prev_root,
@@ -2394,14 +2412,14 @@ impl<'de> Deserialize<'de> for Island {
     {
         #[derive(Deserialize)]
         struct Def {
-            root: usize,
+            root: FaceIndex,
             x: f32,
             y: f32,
             r: f32,
         }
         let d = Def::deserialize(deserializer)?;
         let mut island = Island {
-            root: FaceIndex::from(d.root),
+            root: d.root,
             loc: Vector2::new(d.x, d.y),
             rot: Rad(d.r),
             mx: Matrix3::one(),
@@ -2560,5 +2578,38 @@ impl std::str::FromStr for DashPattern {
         }
         // TODO check max length
         Ok(DashPattern(res))
+    }
+}
+
+#[cfg(test)]
+mod layout_tests {
+    use super::*;
+
+    #[test]
+    fn changing_columns_preserves_page_numbers_and_offsets() {
+        let file = std::io::Cursor::new(include_bytes!("../../examples/pikachu.craft"));
+        let mut craft = Papercraft::load(file).unwrap();
+        let original: Vec<_> = craft.islands().map(|(key, i)| (key, i.location())).collect();
+        let mut options = craft.options().clone();
+        let old_page = options.page_position(1);
+        options.page_cols = 1;
+        let new_page = options.page_position(1);
+        let previous = craft.set_options(options, true);
+        let mut moved = 0;
+        for &(key, pos) in &original {
+            let expected = if pos.x >= old_page.x {
+                moved += 1;
+                pos - old_page + new_page
+            } else {
+                pos
+            };
+            let actual = craft.island_by_key(key).unwrap().location();
+            assert!((actual - expected).magnitude() < 0.001);
+        }
+        assert_eq!(moved, 13);
+        craft.set_options(previous, true);
+        for (key, pos) in original {
+            assert!((craft.island_by_key(key).unwrap().location() - pos).magnitude() < 0.001);
+        }
     }
 }

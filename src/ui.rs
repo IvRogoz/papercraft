@@ -151,7 +151,6 @@ pub enum UndoAction {
     },
     AxisScale(crate::paper::AxisScaleUndo),
     Unfold,
-    Modified,
     IslandOrder {
         prev_order: FxHashMap<FaceIndex, IslandOrder>,
     },
@@ -232,7 +231,8 @@ pub struct PapercraftContext {
     papercraft: Papercraft,
 
     undo_stack: Vec<Vec<UndoAction>>,
-    pub modified: bool,
+    // None means there is no longer a saved state in this undo history.
+    saved_depth: Option<usize>,
 
     // State
     selected_face: Option<FaceIndex>,
@@ -313,6 +313,11 @@ impl Transformation3D {
         tr.recompute_obj();
         tr
     }
+    pub fn set_object(&mut self, obj: Matrix4) {
+        self.obj = obj;
+        self.recompute_obj();
+    }
+
     pub fn recompute_obj(&mut self) {
         let r = Matrix3::from(self.rotation);
         let t = Matrix4::from_translation(self.location);
@@ -426,8 +431,8 @@ pub enum EdgeDrawKind {
     Valley,
 }
 
+#[derive(Default)]
 pub struct PaperDrawFaceArgs {
-    vertices: Vec<MVertex2D>,
     vertices_edge_cut: Vec<Line2D>,
     vertices_edge_crease: Vec<(Line2D, EdgeDrawKind)>,
     vertices_flap: Vec<MVertex2DColor>,
@@ -442,13 +447,26 @@ pub struct PaperDrawFaceArgs {
     flap_cache: Option<Vec<(FaceIndex, FlapVertices)>>,
 }
 
-#[derive(Default)]
 pub struct PaperDrawFaceArgsExtra {
+    // Every face belongs to one piece. Share its coordinates across all piece draws.
+    vertices: Vec<MVertex2D>,
     // Indexed with EdgeIndex
     cut_info: Option<Vec<CutInfo>>,
 }
 
 impl PaperDrawFaceArgsExtra {
+    fn new(model: &Model) -> Self {
+        Self {
+            vertices: vec![MVertex2D::default(); 3 * model.num_faces()],
+            cut_info: None,
+        }
+    }
+
+    pub fn vertices_for_face(&self, face: FaceIndex) -> [Vector2; 3] {
+        let start = 3 * usize::from(face);
+        std::array::from_fn(|i| self.vertices[start + i].pos_2d)
+    }
+
     fn add_cut_info(&mut self, model: &Model) {
         self.cut_info = Some(vec![CutInfo::default(); model.num_edges()]);
     }
@@ -506,36 +524,11 @@ pub enum CutSource {
 }
 
 impl PaperDrawFaceArgs {
-    fn new(model: &Model) -> PaperDrawFaceArgs {
-        PaperDrawFaceArgs {
-            vertices: vec![MVertex2D::default(); 3 * model.num_faces()],
-            vertices_edge_cut: Vec::new(),
-            vertices_edge_crease: Vec::new(),
-            vertices_flap: Vec::new(),
-            vertices_bleed: Vec::new(),
-            vertices_flap_bleed: Vec::new(),
-            vertices_flap_edge: Vec::new(),
-            vertices_shadow_flap: Vec::new(),
-            vertices_text: Vec::new(),
-            fold_texts: Vec::new(),
-            // Optional fields:
-            flap_cache: None,
-        }
-    }
-
     pub fn iter_crease(&self, kind: EdgeDrawKind) -> impl Iterator<Item = (Vector2, Vector2)> + '_ {
         self.vertices_edge_crease
             .iter()
             .filter_map(move |(line, ek)| (*ek == kind).then_some(line))
             .map(|s| (s.p0, s.p1))
-    }
-    pub fn vertices_for_face(&self, i_face: FaceIndex) -> [Vector2; 3] {
-        let i0 = 3 * usize::from(i_face);
-        [
-            self.vertices[i0].pos_2d,
-            self.vertices[i0 + 1].pos_2d,
-            self.vertices[i0 + 2].pos_2d,
-        ]
     }
     pub fn lines_by_cut_info<F>(
         &self,
@@ -764,7 +757,7 @@ impl PapercraftContext {
         PapercraftContext {
             papercraft,
             undo_stack: Vec::new(),
-            modified: false,
+            saved_depth: Some(0),
             selected_face: None,
             selected_edges: None,
             selected_islands: Vec::new(),
@@ -799,8 +792,11 @@ impl PapercraftContext {
     ///
     /// This only touches the document, never the GL objects.
     pub fn prepare_render(&mut self, rebuild: RebuildFlags) {
-        if rebuild.contains(RebuildFlags::ISLANDS | RebuildFlags::SHOW_TEXTS) {
-            self.papercraft.rebuild_island_names();
+        if rebuild.contains(RebuildFlags::ISLANDS) {
+            if rebuild.contains(RebuildFlags::SHOW_TEXTS) {
+                self.papercraft.rebuild_island_names();
+            }
+            self.papercraft.recompute_edge_ids();
         }
     }
 
@@ -850,7 +846,7 @@ fn paper_draw_face(
         let p = papercraft.model().face_plane(face).project(&v.pos(), scale);
         let pos_2d = matrix.transform_point(Point2::from_vec(p)).to_vec();
 
-        args.vertices[i0 + i] = MVertex2D { pos_2d };
+        extra.vertices[i0 + i] = MVertex2D { pos_2d };
     }
 
     for (i_v0, i_v1, i_edge) in face.vertices_with_edges() {
@@ -1467,8 +1463,8 @@ impl GlView {
         show_texts: bool,
     ) {
         let options = inputs.papercraft.options();
-        let mut args = PaperDrawFaceArgs::new(inputs.papercraft.model());
-        let mut extra = PaperDrawFaceArgsExtra::default();
+        let mut args = PaperDrawFaceArgs::default();
+        let mut extra = PaperDrawFaceArgsExtra::new(inputs.papercraft.model());
         if (options.edge_id_position != EdgeIdPosition::None || options.show_part_name)
             && show_texts
         {
@@ -1609,7 +1605,7 @@ impl GlView {
             }
         }
 
-        self.paper_vertices.set(args.vertices);
+        self.paper_vertices.set(extra.vertices);
         build_vertices_for_lines_2d(
             self.paper_vertices_edge_cut.data_mut(),
             &args.vertices_edge_cut,
@@ -2969,11 +2965,7 @@ impl PapercraftContext {
             .collect();
         let joins = self.papercraft.auto_unfold();
         let mut undo = Vec::new();
-        for (join_result, flap_side) in joins {
-            undo.push(UndoAction::FlapToggle {
-                i_edge: join_result.i_edge,
-                flap_side,
-            });
+        for join_result in joins {
             undo.push(UndoAction::EdgeJoin { join_result });
         }
         if auto_size {
@@ -3223,6 +3215,11 @@ impl PapercraftContext {
         let Some(action_pack) = self.undo_stack.pop() else {
             return UndoResult::False;
         };
+        // Once undo passes the saved document, a new branch at the same
+        // depth is a different document. There is no redo stack.
+        if self.saved_depth.is_some_and(|depth| depth > self.undo_stack.len()) {
+            self.saved_depth = None;
+        }
 
         let mut res = UndoResult::Model;
 
@@ -3282,22 +3279,25 @@ impl PapercraftContext {
                 Some(UndoResult::Geometry)
             }
             UndoAction::Unfold => None,
-            UndoAction::Modified => {
-                self.modified = false;
-                None
-            }
         }
     }
 
-    pub fn push_undo_action(&mut self, mut action: Vec<UndoAction>) {
-        if action.is_empty() {
-            return;
+    pub fn is_modified(&self) -> bool {
+        self.saved_depth != Some(self.undo_stack.len())
+    }
+
+    pub fn mark_saved(&mut self) {
+        self.saved_depth = Some(self.undo_stack.len());
+    }
+
+    pub fn mark_unsaved(&mut self) {
+        self.saved_depth = None;
+    }
+
+    pub fn push_undo_action(&mut self, action: Vec<UndoAction>) {
+        if !action.is_empty() {
+            self.undo_stack.push(action);
         }
-        if !self.modified {
-            action.push(UndoAction::Modified);
-            self.modified = true;
-        }
-        self.undo_stack.push(action);
     }
 
     pub fn has_selected_islands(&self) -> bool {
@@ -3334,13 +3334,13 @@ impl PapercraftContext {
 pub fn lines_by_island(
     papercraft: &Papercraft,
 ) -> (Vec<(IslandKey, PaperDrawFaceArgs)>, PaperDrawFaceArgsExtra) {
-    let mut extra = PaperDrawFaceArgsExtra::default();
+    let mut extra = PaperDrawFaceArgsExtra::new(papercraft.model());
     extra.add_cut_info(papercraft.model());
 
     let by_island = papercraft
         .islands()
         .map(|(i_island, island)| {
-            let mut args = PaperDrawFaceArgs::new(papercraft.model());
+            let mut args = PaperDrawFaceArgs::default();
             let _ = papercraft.traverse_faces(island, |i_face, face, mx| {
                 paper_draw_face(
                     papercraft, face, i_face, i_island, mx, &mut args, &mut extra,
@@ -3732,6 +3732,59 @@ mod tests {
     use std::path::Path;
 
     #[test]
+    fn replacing_geometry_refreshes_view_and_picking_matrices() {
+        let mut trans = Transformation3D::new(
+            Matrix4::one(), Vector3::zero(), Quaternion::one(), 1.0, Matrix4::one(),
+        );
+        let object = Matrix4::from_scale(0.5)
+            * Matrix4::from_translation(Vector3::new(4.0, -2.0, 8.0));
+        trans.set_object(object);
+        assert_eq!(trans.view, object);
+        assert_eq!(trans.view_inv * trans.view, Matrix4::one());
+    }
+
+    #[test]
+    fn undo_tracks_the_saved_document_across_branches_and_imports() {
+        let mut editor = PapercraftContext::new(Papercraft::empty());
+        let edit = |e: &mut PapercraftContext| e.push_undo_action(vec![UndoAction::Unfold]);
+        edit(&mut editor);
+        editor.mark_saved();
+        edit(&mut editor);
+        assert!(editor.is_modified());
+        let _ = editor.undo_action();
+        assert!(!editor.is_modified());
+        let _ = editor.undo_action();
+        assert!(editor.is_modified());
+        edit(&mut editor);
+        assert!(editor.is_modified());
+        editor.mark_saved();
+        editor.mark_unsaved();
+        edit(&mut editor);
+        let _ = editor.undo_action();
+        assert!(editor.is_modified());
+    }
+
+    #[test]
+    fn new_cut_has_a_printable_id_and_shares_the_face_buffer() {
+        let file = std::io::Cursor::new(include_bytes!("../examples/die.craft"));
+        let mut editor = PapercraftContext::new(Papercraft::load(file).unwrap());
+        let edge = editor.papercraft.model().edges().map(|(i, _)| i)
+            .find(|&i| matches!(editor.papercraft.edge_status(i), EdgeStatus::Joined))
+            .unwrap();
+        assert!(editor.papercraft.edge_id(edge).is_none());
+        let undo = editor.edge_toggle_cut(edge, None).unwrap();
+        editor.push_undo_action(undo);
+        editor.prepare_render(RebuildFlags::ISLANDS | RebuildFlags::SHOW_TEXTS);
+        assert!(editor.papercraft.edge_id(edge).is_some());
+        let (pieces, extra) = lines_by_island(&editor.papercraft);
+        assert_eq!(pieces.len(), 2);
+        assert_eq!(extra.vertices.len(), editor.papercraft.model().num_faces() * 3);
+        let _ = editor.undo_action();
+        editor.prepare_render(RebuildFlags::ISLANDS);
+        assert!(editor.papercraft.edge_id(edge).is_none());
+    }
+
+    #[test]
     fn paper_line_preview_widens_visible_strokes_only() {
         let mut vertices = Vec::new();
         let mut line = Line2D {
@@ -3856,7 +3909,7 @@ mod tests {
             seams,
         );
         assert!(!editor.can_undo());
-        assert!(!editor.modified);
+        assert!(!editor.is_modified());
     }
 
     #[test]
@@ -3908,8 +3961,8 @@ mod tests {
             island.reset_transformation(island.root_face(), Rad(0.0), Vector2::new(x, 0.0));
         }
 
-        let mut draw = PaperDrawFaceArgs::new(editor.papercraft.model());
-        let mut extra = PaperDrawFaceArgsExtra::default();
+        let mut draw = PaperDrawFaceArgs::default();
+        let mut extra = PaperDrawFaceArgsExtra::new(editor.papercraft.model());
         for (key, island) in editor.papercraft.islands() {
             let _ = editor
                 .papercraft
@@ -3927,7 +3980,7 @@ mod tests {
                 });
         }
         let boxes = [0, 3].map(|start| {
-            let points = draw.vertices[start..start + 3]
+            let points = extra.vertices[start..start + 3]
                 .iter()
                 .map(|vertex| editor.ui.trans_paper.paper_unclick(size, vertex.pos_2d))
                 .collect::<Vec<_>>();
@@ -3975,7 +4028,7 @@ mod tests {
                 Some(origin),
                 mods,
                 true,
-                &draw.vertices,
+                &extra.vertices,
             );
             assert!(editor.pre_selection_rectangle().is_some());
             let _ = editor.paper_button1_drag_complete_event();
@@ -3988,6 +4041,6 @@ mod tests {
         let flags = editor.paper_button1_release_event(size, blank, plain);
         assert!(flags.contains(RebuildFlags::SELECTION));
         assert_eq!(selection(&editor), [false, false]);
-        assert!(!editor.modified);
+        assert!(!editor.is_modified());
     }
 }

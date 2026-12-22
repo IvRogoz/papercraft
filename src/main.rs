@@ -43,6 +43,7 @@ mod file_dialog;
 mod menu;
 mod paper;
 mod printable;
+mod project_file;
 mod scene_tools;
 mod semaphore;
 mod ttf_subset;
@@ -805,6 +806,26 @@ enum MenuAction {
         alphabetically: bool,
     },
     ToggleViewSetting(ViewSetting),
+}
+
+impl MenuAction {
+    fn requires_editable_document(&self) -> bool {
+        matches!(
+            self,
+            Self::Save
+                | Self::UpdateModel(_)
+                | Self::ImportModel(_)
+                | Self::Unfold
+                | Self::ArrangePieces(_)
+                | Self::ToggleScaleTool
+                | Self::ApplyDisplayOptions { .. }
+                | Self::Undo
+                | Self::MoveLabels(_)
+                | Self::ReorderLabels
+                | Self::SetMouseMode(_)
+                | Self::RepackIslands { .. }
+        )
+    }
 }
 
 // Returns `Some(true)` if "OK", `Some(false)`, if "Cancel" or not opened, `None` if opened.
@@ -2450,7 +2471,7 @@ impl GlobalContext {
     }
 
     fn check_modified(&self) -> WithConfirm {
-        if self.data.modified {
+        if self.data.is_modified() {
             WithConfirm::Requested
         } else {
             WithConfirm::Confirmed
@@ -2585,21 +2606,27 @@ impl GlobalContext {
                 (imgui::KeyMod::Ctrl, imgui::Key::S),
                 imgui::InputFlags::RouteGlobal,
             ) {
-                menu_action = Some(MenuAction::Save);
+                if self.modifiable() && !self.data.papercraft().model().is_empty() {
+                    menu_action = Some(MenuAction::Save);
+                }
             }
             // save as ...
             if ui.shortcut_ex(
                 (imgui::KeyMod::Ctrl | imgui::KeyMod::Shift, imgui::Key::S),
                 imgui::InputFlags::RouteGlobal,
             ) {
-                menu_action = Some(MenuAction::SaveAs);
+                if !self.data.papercraft().model().is_empty() {
+                    menu_action = Some(MenuAction::SaveAs);
+                }
             }
             // update with new model
             if ui.shortcut_ex(
                 (imgui::KeyMod::Ctrl, imgui::Key::I),
                 imgui::InputFlags::RouteGlobal,
             ) {
-                menu_action = Some(MenuAction::UpdateModel(self.check_modified()));
+                if self.modifiable() {
+                    menu_action = Some(MenuAction::UpdateModel(self.check_modified()));
+                }
             }
             //generate paper printable
             if ui.shortcut_ex(
@@ -2853,6 +2880,9 @@ impl GlobalContext {
     }
 
     fn run_menu_action(&mut self, ui: &Ui, menu_action: MenuAction) {
+        if !self.modifiable() && menu_action.requires_editable_document() {
+            return;
+        }
         // Preprocess the action:
         let menu_action = match (menu_action, &self.file_name) {
             // a Save without a default file name is converted into a SaveAs
@@ -3400,7 +3430,7 @@ impl GlobalContext {
     }
 
     fn title(&self, with_unsaved_check: bool) -> String {
-        let unsaved = if with_unsaved_check && self.data.modified {
+        let unsaved = if with_unsaved_check && self.data.is_modified() {
             "*"
         } else {
             ""
@@ -3434,7 +3464,15 @@ impl GlobalContext {
         }
     }
     fn run_file_action(&mut self, imgui: &imgui::Context, action: &FileOperation) -> Result<()> {
-        let file_name = action.file_name.as_ref();
+        let file_name: &Path = &action.file_name;
+        if !self.modifiable() {
+            if matches!(action.action, FileAction::UpdateObj | FileAction::ImportModel) {
+                anyhow::bail!("Cannot update a read-only project");
+            }
+            if action.action.is_save() && let Some(source) = self.file_name.as_deref() {
+                project_file::check_copy_target(source, file_name)?;
+            }
+        }
         match action.action {
             FileAction::OpenCraft => {
                 self.open_craft(file_name)?;
@@ -3450,8 +3488,10 @@ impl GlobalContext {
                 // PNG files are not premultiplied, but the redered framebuffer is
                 demultiply_image(&mut thumbnail);
                 self.save_as_craft(file_name, Some(thumbnail))?;
-                self.data.modified = false;
-                self.file_name = Some(file_name.to_owned());
+                if self.modifiable() {
+                    self.data.mark_saved();
+                    self.file_name = Some(file_name.to_owned());
+                }
             }
             FileAction::ImportModel => {
                 let is_native = self.import_model(file_name)?;
@@ -3459,13 +3499,12 @@ impl GlobalContext {
                     // just like "open"
                     self.file_name = Some(file_name.to_owned());
                 } else {
-                    self.data.modified = true;
+                    self.data.mark_unsaved();
                     self.file_name = None;
                 }
             }
             FileAction::UpdateObj => {
                 self.update_obj(file_name)?;
-                self.data.modified = true;
             }
             FileAction::ExportObj => self.export_obj(file_name)?,
             FileAction::GeneratePrintable => {
@@ -3478,7 +3517,8 @@ impl GlobalContext {
         let fs = std::fs::File::open(file_name)
             .with_context(|| tr!("Error opening file {}", file_name.display()))?;
         let fs = std::io::BufReader::new(fs);
-        let papercraft = Papercraft::load(fs)
+        let papercraft = std::panic::catch_unwind(|| Papercraft::load(fs))
+            .map_err(|_| anyhow::anyhow!("Invalid Papercraft archive"))?
             .with_context(|| tr!("Error loading file {}", file_name.display()))?;
         self.load_papercraft(papercraft)?;
         self.data.reset_views(self.sz_scene, self.sz_paper);
@@ -3621,14 +3661,8 @@ impl GlobalContext {
     }
 
     fn save_as_craft(&self, file_name: &Path, thumbnail: Option<image::RgbaImage>) -> Result<()> {
-        let f = std::fs::File::create(file_name)
-            .with_context(|| tr!("Error creating file {}", file_name.display()))?;
-        let f = std::io::BufWriter::new(f);
-        self.data
-            .papercraft()
-            .save(f, thumbnail)
-            .with_context(|| tr!("Error saving file {}", file_name.display()))?;
-        Ok(())
+        project_file::save(file_name, |writer| self.data.papercraft().save(writer, thumbnail))
+            .with_context(|| tr!("Error saving file {}", file_name.display()))
     }
     fn import_model(&mut self, file_name: &Path) -> Result<bool> {
         let (papercraft, is_native) = import_model_file(file_name)?;
@@ -3652,8 +3686,8 @@ impl GlobalContext {
         // that actually depends on the new loaded model.
         let obj = self.data.ui.trans_scene.obj;
         self.data.ui = prev_ui;
-        self.data.ui.trans_scene.obj = obj;
-        self.data.modified = true;
+        self.data.ui.trans_scene.set_object(obj);
+        self.data.mark_unsaved();
         Ok(())
     }
 
@@ -3676,7 +3710,7 @@ impl GlobalContext {
 
     fn save_backup_on_panic(&self) {
         log::info!("Crashing! trying to backup the current document");
-        if !self.data.modified {
+        if !self.data.is_modified() {
             log::info!("backup not needed");
             return;
         }
@@ -3694,9 +3728,13 @@ impl GlobalContext {
     }
     /// Replaces the document, rebuilding the GL objects that belong to it.
     fn load_papercraft(&mut self, papercraft: Papercraft) -> Result<()> {
-        self.gl_model = GlModel::new(&papercraft, &self.gl_fixs.gl)?;
-        self.gl_view = GlView::new(&papercraft, &self.gl_model, &self.gl_fixs.gl)?;
-        self.data = PapercraftContext::new(papercraft);
+        // Prepare the replacement before changing any part of the current document.
+        let model = GlModel::new(&papercraft, &self.gl_fixs.gl)?;
+        let view = GlView::new(&papercraft, &model, &self.gl_fixs.gl)?;
+        let data = PapercraftContext::new(papercraft);
+        self.gl_view = view;
+        self.gl_model = model;
+        self.data = data;
         self.scale_tool = false;
         self.scene_tools.cancel();
         Ok(())
@@ -3713,9 +3751,10 @@ impl GlobalContext {
         self.gl_model = model;
         self.gl_view = view;
         let scene = &mut self.data.ui.trans_scene;
-        scene.obj = util_3d::Matrix4::from_scale(scale)
-            * util_3d::Matrix4::from_translation(-(min + max) * 0.5);
-        scene.recompute_obj();
+        scene.set_object(
+            util_3d::Matrix4::from_scale(scale)
+                * util_3d::Matrix4::from_translation(-(min + max) * 0.5),
+        );
         self.add_rebuild(RebuildFlags::all());
         Ok(())
     }
@@ -4607,7 +4646,7 @@ fn printable_island_name(
             let center: Vector2 = flat_face
                 .iter()
                 .map(|(i_face, area)| {
-                    let vv: Vector2 = args.vertices_for_face(*i_face).into_iter().sum();
+                    let vv: Vector2 = extra.vertices_for_face(*i_face).into_iter().sum();
                     vv * *area
                 })
                 .sum();
@@ -4958,4 +4997,19 @@ fn check_version() -> Result<(Version, String)> {
     let version = &location[slash + 1..];
     let version = version.strip_prefix("v").unwrap_or(version);
     Ok((Version::new(version), String::from(location)))
+}
+
+#[cfg(test)]
+mod command_tests {
+    use super::*;
+
+    #[test]
+    fn read_only_blocks_updates_and_save_but_allows_a_copy() {
+        assert!(MenuAction::Save.requires_editable_document());
+        for confirm in [WithConfirm::Confirmed, WithConfirm::Requested] {
+            assert!(MenuAction::UpdateModel(confirm).requires_editable_document());
+        }
+        assert!(!MenuAction::SaveAs.requires_editable_document());
+        assert!(!MenuAction::GeneratePrintable.requires_editable_document());
+    }
 }
